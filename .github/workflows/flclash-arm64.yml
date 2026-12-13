@@ -4,9 +4,6 @@ on:
     branches: [main]
   workflow_dispatch:
 
-permissions:
-  contents: read
-
 env:
   APP_NAME: ${{ vars.APP_NAME || 'FlClash 个人版' }}
   APP_PACKAGE_NAME: ${{ vars.APP_PACKAGE_NAME || 'com.follow.clash.personal' }}
@@ -21,7 +18,9 @@ defaults:
 
 jobs:
   build:
-    name: Build FlClash v0.9.5 ARM64
+    name: Build, sign and release FlClash v0.9.5 ARM64
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -142,32 +141,12 @@ jobs:
           mkdir "$RUNNER_TEMP/compiled"
           cp dist/FlClash-0.9.5-android-arm64.apk "$RUNNER_TEMP/compiled/FlClash.apk"
 
-      - name: Transfer the test build to the signing job
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: intermediate-${{ github.run_id }}
-          path: ${{ runner.temp }}/compiled/FlClash.apk
-          if-no-files-found: error
-          retention-days: 1
-          overwrite: true
-          compression-level: 0
-
-  sign:
-    name: Sign and verify
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: intermediate-${{ github.run_id }}
-          path: input
-
       - name: Verify the app and ARM64 architecture
+        working-directory: ${{ runner.temp }}/compiled
         run: |
           set -euo pipefail
           tools="$ANDROID_HOME/build-tools/37.0.0"
-          "$tools/aapt2" dump badging input/FlClash.apk > "$RUNNER_TEMP/metadata"
+          "$tools/aapt2" dump badging FlClash.apk > "$RUNNER_TEMP/metadata"
           grep -F "versionCode='2026114607' versionName='0.9.5'" "$RUNNER_TEMP/metadata"
           grep -Fx "native-code: 'arm64-v8a'" "$RUNNER_TEMP/metadata"
           grep -F "package: name='$APP_PACKAGE_NAME'" "$RUNNER_TEMP/metadata"
@@ -177,6 +156,7 @@ jobs:
           grep -Fx "application-label:'$label'" "$RUNNER_TEMP/metadata"
 
       - name: Sign with the saved key and verify the result
+        working-directory: ${{ runner.temp }}/compiled
         env:
           STORE: ${{ secrets.FLCLASH_P12 }}
           PASSWORD: ${{ secrets.FLCLASH_PASSWORD }}
@@ -191,7 +171,7 @@ jobs:
           mkdir result
           apk=FlClash-0.9.5-arm64.apk
           "$tools/apksigner" sign --ks "$store" --ks-type PKCS12 --ks-key-alias personal \
-            --ks-pass env:PASSWORD --key-pass env:PASSWORD --out "result/$apk" input/FlClash.apk
+            --ks-pass env:PASSWORD --key-pass env:PASSWORD --out "result/$apk" FlClash.apk
           unset PASSWORD
           cd result
           "$tools/apksigner" verify --print-certs "$apk" > certificate.txt
@@ -199,15 +179,15 @@ jobs:
           sha256sum "$apk" > SHA256SUMS
           grep 'certificate SHA-256 digest' certificate.txt >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Download this signed APK
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: FlClash-ARM64-signed
-          path: |
-            result/*.apk
-            result/SHA256SUMS
-            result/certificate.txt
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 7
-          compression-level: 0
+      - name: Publish the signed APK to GitHub Releases
+        working-directory: ${{ runner.temp }}/compiled/result
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha256sum --check SHA256SUMS
+          tag="v0.9.5-build.$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
+          url=$(gh release create "$tag" FlClash-0.9.5-arm64.apk SHA256SUMS certificate.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$APP_NAME $tag (ARM64)" --notes "Android ARM64 · $APP_PACKAGE_NAME")
+          printf '[GitHub Release](%s)\n' "$url" >> "$GITHUB_STEP_SUMMARY"
