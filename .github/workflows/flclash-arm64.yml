@@ -1,0 +1,219 @@
+name: FlClash ARM64
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  APP_NAME: ${{ vars.APP_NAME || 'FlClash 个人版' }}
+  APP_PACKAGE_NAME: ${{ vars.APP_PACKAGE_NAME || 'com.follow.clash.personal' }}
+
+concurrency:
+  group: flclash-arm64-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build FlClash v0.9.5 ARM64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check repository and signing settings
+        env:
+          PRIVATE_REPO: ${{ github.event.repository.private }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          HAS_STORE: ${{ secrets.FLCLASH_P12 != '' }}
+          HAS_PASSWORD: ${{ secrets.FLCLASH_PASSWORD != '' }}
+        run: |
+          set -euo pipefail
+          if [[ "$PRIVATE_REPO" != true || "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "::error::请使用私有仓库的默认分支。"
+            exit 1
+          fi
+          if [[ "$HAS_STORE" != true || "$HAS_PASSWORD" != true ]]; then
+            echo "::error::请先在仓库的 Actions Secrets 中设置 FLCLASH_P12 和 FLCLASH_PASSWORD。"
+            exit 1
+          fi
+
+      - name: Read this repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Select project
+        id: project
+        run: |
+          set -euo pipefail
+          if [[ -f pubspec.yaml || -e android || -e core ]]; then
+            test -f tool/package.dart
+            test -f android/app/build.gradle.kts
+            echo 'dir=.' >> "$GITHUB_OUTPUT"
+          else
+            echo 'dir=upstream' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Fetch official v0.9.5 for a workflow-only repository
+        if: steps.project.outputs.dir == 'upstream'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: concord-net/FlClash
+          ref: deba70d80d2af509171f9c6465de9d14719f0399
+          path: upstream
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set the Android app name and package
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+
+          name = os.environ["APP_NAME"]
+          package = os.environ["APP_PACKAGE_NAME"]
+          if not name.strip() or re.search(r"[\x00-\x1f\x7f]", name):
+              raise SystemExit("::error::APP_NAME 不能为空或包含控制字符。")
+          if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", package):
+              raise SystemExit("::error::APP_PACKAGE_NAME 格式错误。示例为 com.example.app。")
+
+          values = Path("android/app/src/release/res/values")
+          values.mkdir(parents=True, exist_ok=True)
+          resources = ET.Element("resources")
+          label = ET.SubElement(resources, "string", name="app_name", formatted="false")
+          label.text = json.dumps(name, ensure_ascii=False)
+          ET.ElementTree(resources).write(values / "app_name.xml", encoding="utf-8")
+          PY
+
+          # 直接设置发布版的完整包名，避免追加 .dev 或 .personal。
+          cat >> android/app/build.gradle.kts <<'KTS'
+
+          androidComponents {
+              onVariants(selector().withBuildType("release")) { variant ->
+                  variant.applicationId.set(providers.environmentVariable("APP_PACKAGE_NAME"))
+              }
+          }
+          KTS
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          java-version: '17'
+          distribution: temurin
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.1'
+          cache: false
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: stable
+          flutter-version: '3.50.1'
+          cache: false
+
+      - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
+        id: ndk
+        with:
+          ndk-version: r28c
+          add-to-path: true
+          link-to-sdk: true
+
+      - name: Compile Android ARM64
+        working-directory: ${{ steps.project.outputs.dir }}
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          test -f core/Clash.Meta/go.mod
+          test -f plugins/prism_ui/pubspec.yaml
+          bundle=core/Clash.Meta/component/ca/ca-certificates.crt
+          curl -fsSL --retry 3 https://curl.se/ca/cacert-2026-09-25.pem -o "$bundle"
+          echo "a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505  $bundle" | sha256sum -c -
+          grep -q '^version: 0\.9\.5+' pubspec.yaml
+          sed -i 's/^version: .*/version: 0.9.5+2026112607/' pubspec.yaml
+          flutter pub get
+          dart tool/package.dart android --arch arm64 --env stable --tag v0.9.5
+          mkdir "$RUNNER_TEMP/compiled"
+          cp dist/FlClash-0.9.5-android-arm64.apk "$RUNNER_TEMP/compiled/FlClash.apk"
+
+      - name: Transfer the test build to the signing job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: intermediate-${{ github.run_id }}
+          path: ${{ runner.temp }}/compiled/FlClash.apk
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+          compression-level: 0
+
+  sign:
+    name: Sign and verify
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: intermediate-${{ github.run_id }}
+          path: input
+
+      - name: Verify the app and ARM64 architecture
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/37.0.0"
+          "$tools/aapt2" dump badging input/FlClash.apk > "$RUNNER_TEMP/metadata"
+          grep -F "versionCode='2026114607' versionName='0.9.5'" "$RUNNER_TEMP/metadata"
+          grep -Fx "native-code: 'arm64-v8a'" "$RUNNER_TEMP/metadata"
+          grep -F "package: name='$APP_PACKAGE_NAME'" "$RUNNER_TEMP/metadata"
+          # aapt2 会转义反斜杠和双引号。
+          label=${APP_NAME//\\/\\\\}
+          label=${label//\"/\\\"}
+          grep -Fx "application-label:'$label'" "$RUNNER_TEMP/metadata"
+
+      - name: Sign with the saved key and verify the result
+        env:
+          STORE: ${{ secrets.FLCLASH_P12 }}
+          PASSWORD: ${{ secrets.FLCLASH_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          store=$(mktemp "$RUNNER_TEMP/keystore.XXXXXXXX")
+          trap 'rm -f -- "$store"' EXIT
+          printf '%s' "$STORE" | tr -d '[:space:]' | base64 --decode > "$store"
+          unset STORE
+          tools="$ANDROID_HOME/build-tools/37.0.0"
+          mkdir result
+          apk=FlClash-0.9.5-arm64.apk
+          "$tools/apksigner" sign --ks "$store" --ks-type PKCS12 --ks-key-alias personal \
+            --ks-pass env:PASSWORD --key-pass env:PASSWORD --out "result/$apk" input/FlClash.apk
+          unset PASSWORD
+          cd result
+          "$tools/apksigner" verify --print-certs "$apk" > certificate.txt
+          "$tools/aapt2" dump badging "$apk" | cmp - "$RUNNER_TEMP/metadata"
+          sha256sum "$apk" > SHA256SUMS
+          grep 'certificate SHA-256 digest' certificate.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Download this signed APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: FlClash-ARM64-signed
+          path: |
+            result/*.apk
+            result/SHA256SUMS
+            result/certificate.txt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+          compression-level: 0
