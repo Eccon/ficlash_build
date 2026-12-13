@@ -25,18 +25,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - name: Check repository and signing settings
+      - name: Check signing settings
         env:
-          PRIVATE_REPO: ${{ github.event.repository.private }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           HAS_STORE: ${{ secrets.FLCLASH_P12 != '' }}
           HAS_PASSWORD: ${{ secrets.FLCLASH_PASSWORD != '' }}
         run: |
           set -euo pipefail
-          if [[ "$PRIVATE_REPO" != true || "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
-            echo "::error::请使用私有仓库的默认分支。"
-            exit 1
-          fi
           if [[ "$HAS_STORE" != true || "$HAS_PASSWORD" != true ]]; then
             echo "::error::请先在仓库的 Actions Secrets 中设置 FLCLASH_P12 和 FLCLASH_PASSWORD。"
             exit 1
