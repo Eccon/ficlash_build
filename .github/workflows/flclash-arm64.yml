@@ -298,6 +298,56 @@ jobs:
           java-version: '17'
           distribution: temurin
 
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/pre' }}
+
+      - name: Use the Google mirror for Maven Central
+        run: |
+          set -euo pipefail
+          gradle_home="${GRADLE_USER_HOME:-$HOME/.gradle}"
+          mkdir -p "$gradle_home/init.d"
+          cat > "$gradle_home/init.d/central-mirror.gradle" <<'GRADLE'
+          import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+          
+          def centralMirror = 'https://maven-central.storage-download.googleapis.com/maven2'
+          def configureRepository = { repository ->
+              if (repository instanceof MavenArtifactRepository) {
+                  if (repository.url.host in ['repo.maven.apache.org', 'repo1.maven.org']) {
+                      repository.setUrl(centralMirror)
+                  }
+                  if (repository.url.host == 'plugins.gradle.org') {
+                      repository.content {
+                          excludeGroupByRegex('org[.]jetbrains[.]kotlin([.].*)?')
+                          excludeGroupByRegex('org[.]jetbrains[.]kotlinx([.].*)?')
+                      }
+                  }
+              }
+          }
+          
+          gradle.beforeSettings { settings ->
+              def repositories = settings.pluginManagement.repositories
+              repositories.all { configureRepository(it) }
+              repositories.google()
+              repositories.maven {
+                  name = 'MavenCentralGoogleMirror'
+                  url = uri(centralMirror)
+              }
+              repositories.gradlePluginPortal()
+              settings.dependencyResolutionManagement.repositories.all { configureRepository(it) }
+          }
+          
+          gradle.beforeProject { project ->
+              project.buildscript.repositories.all { configureRepository(it) }
+              project.buildscript.repositories.maven {
+                  name = 'MavenCentralGoogleMirror'
+                  url = uri(centralMirror)
+              }
+              project.repositories.all { configureRepository(it) }
+          }
+          GRADLE
+
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version: ${{ env.GO_VERSION }}
@@ -329,7 +379,22 @@ jobs:
           curl -fsSL --retry 3 "https://curl.se/ca/$CA_BUNDLE" -o "$CA_BUNDLE_PATH"
           echo "$CA_BUNDLE_SHA256  $CA_BUNDLE_PATH" | sha256sum -c -
           flutter pub get
-          dart tool/package.dart android --arch arm64 --env stable --tag "$RELEASE_TAG"
+          for attempt in 1 2 3; do
+            if dart tool/package.dart android --arch arm64 --env stable --tag "$RELEASE_TAG" \
+              2>&1 | tee "$RUNNER_TEMP/android-build.log"; then
+              break
+            else
+              status=$?
+            fi
+            if [[ "$attempt" -eq 3 ]] || ! grep -Eiq \
+              'Received status code (429|502|503|504)|Too Many Requests|Read timed out|Connect timed out|Connection reset' \
+              "$RUNNER_TEMP/android-build.log"; then
+              exit "$status"
+            fi
+            delay=$((60 * attempt * attempt))
+            echo "::warning::依赖下载失败，等待 $delay 秒后重试（$attempt/3）。"
+            sleep "$delay"
+          done
           mkdir "$RUNNER_TEMP/compiled"
           cp "dist/$APK_NAME" "$RUNNER_TEMP/compiled/FlClash.apk"
 
