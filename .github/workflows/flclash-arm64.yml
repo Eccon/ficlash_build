@@ -1,8 +1,18 @@
 name: FlClash ARM64
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: '上游正式版本，例如 v0.9.5。留空则检查最新版。'
+        required: false
+        type: string
+      rebuild:
+        description: '重新构建并替换所选版本的 APK'
+        required: false
+        default: false
+        type: boolean
   schedule:
     # 每天北京时间 10:00 检查一次。
     - cron: '0 2 * * *'
@@ -34,11 +44,14 @@ jobs:
       sha: ${{ steps.release.outputs.sha }}
       apk: ${{ steps.release.outputs.apk }}
       checksums: ${{ steps.release.outputs.checksums }}
+      latest: ${{ steps.release.outputs.latest }}
     steps:
       - name: Check upstream and published APKs
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.upstream_tag || '' }}
+          REBUILD: ${{ inputs.rebuild || false }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -79,8 +92,14 @@ jobs:
               }
 
           upstream = os.environ["UPSTREAM_REPOSITORY"]
-          release = api(f"repos/{upstream}/releases/latest")
+          requested = os.environ["REQUESTED_TAG"].strip()
+          if requested and not re.fullmatch(r"v\d+\.\d+\.\d+", requested):
+              raise SystemExit("::error::请选择 vX.Y.Z 格式的上游正式版本。")
+          latest = api(f"repos/{upstream}/releases/latest")
+          release = api(f"repos/{upstream}/releases/tags/{requested}") if requested else latest
           if release is None:
+              if requested:
+                  raise SystemExit(f"::error::上游没有 {requested} 这个正式 Release。")
               finish(False, "上游还没有正式 Release。")
               raise SystemExit(0)
           tag = release["tag_name"]
@@ -93,7 +112,7 @@ jobs:
               finish(False, f"等待上游 {tag} 上传 ARM64 APK 和校验文件。")
               raise SystemExit(0)
           own = api(f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/tags/{tag}")
-          if own and not own["draft"] and not own["prerelease"]:
+          if own and not own["draft"] and not own["prerelease"] and os.environ["REBUILD"] != "true":
               if {apk, checksums, "certificate.txt"}.issubset(assets(own)):
                   finish(False, f"{tag} 已发布，本次跳过构建。", tag=tag)
                   raise SystemExit(0)
@@ -101,7 +120,11 @@ jobs:
           sha = commit["sha"] if commit else ""
           if not re.fullmatch(r"[0-9a-f]{40}", sha):
               raise SystemExit("::error::无法解析上游 Release 对应的源码提交。")
-          finish(True, f"准备从上游 {tag} 的源码构建。", tag=tag, sha=sha, apk=apk, checksums=checksums)
+          finish(
+              True, f"准备从上游 {tag} 的源码构建。",
+              tag=tag, sha=sha, apk=apk, checksums=checksums,
+              latest=str(latest is not None and tag == latest["tag_name"]).lower(),
+          )
           PY
 
   build:
@@ -117,6 +140,7 @@ jobs:
       UPSTREAM_SHA: ${{ needs.check.outputs.sha }}
       APK_NAME: ${{ needs.check.outputs.apk }}
       CHECKSUMS_NAME: ${{ needs.check.outputs.checksums }}
+      MAKE_LATEST: ${{ needs.check.outputs.latest }}
     steps:
       - name: Check signing settings
         env:
@@ -203,8 +227,6 @@ jobs:
               raise SystemExit("::error::上游 Release 状态发生变化，请重新运行。")
           notes = (
               f"Android ARM64 · {os.environ['APP_PACKAGE_NAME']}\n\n"
-              f"Built from https://github.com/{os.environ['UPSTREAM_REPOSITORY']}/tree/{os.environ['UPSTREAM_SHA']}\n\n"
-              + (release.get("body") or "")
           )
           (temp / "release-notes.md").write_text(notes, encoding="utf-8")
           PY
@@ -301,7 +323,7 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
         with:
-          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/pre' }}
+          cache-read-only: ${{ github.ref_name != github.event.repository.default_branch && github.ref != 'refs/heads/pre' }}
 
       - name: Use the Google mirror for Maven Central
         run: |
@@ -446,6 +468,6 @@ jobs:
           gh release upload "$RELEASE_TAG" "$APK_NAME" "$CHECKSUMS_NAME" certificate.txt \
             --repo "$GITHUB_REPOSITORY" --clobber
           gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease=false \
-            --latest --title "$APP_NAME $RELEASE_TAG (ARM64)" --notes-file "$RUNNER_TEMP/release-notes.md"
+            --latest="$MAKE_LATEST" --title "$APP_NAME $RELEASE_TAG (ARM64)" --notes-file "$RUNNER_TEMP/release-notes.md"
           printf '[GitHub Release](https://github.com/%s/releases/tag/%s)\n' \
             "$GITHUB_REPOSITORY" "$RELEASE_TAG" >> "$GITHUB_STEP_SUMMARY"
