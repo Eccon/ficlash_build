@@ -3,13 +3,19 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  schedule:
+    - cron: '23 */2 * * *'
+
+permissions:
+  contents: read
 
 env:
   APP_NAME: ${{ vars.APP_NAME || 'FlClash 个人版' }}
   APP_PACKAGE_NAME: ${{ vars.APP_PACKAGE_NAME || 'com.follow.clash.personal' }}
+  UPSTREAM_REPOSITORY: concord-net/FlClash
 
 concurrency:
-  group: flclash-arm64-${{ github.ref }}
+  group: flclash-arm64-release-sync
   cancel-in-progress: false
 
 defaults:
@@ -17,12 +23,99 @@ defaults:
     shell: bash
 
 jobs:
+  check:
+    name: Check the latest upstream release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      build: ${{ steps.release.outputs.build }}
+      tag: ${{ steps.release.outputs.tag }}
+      sha: ${{ steps.release.outputs.sha }}
+      apk: ${{ steps.release.outputs.apk }}
+      checksums: ${{ steps.release.outputs.checksums }}
+    steps:
+      - name: Check upstream and published APKs
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+
+          def api(path):
+              request = Request(
+                  f"https://api.github.com/{path}",
+                  headers={
+                      "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+              )
+              try:
+                  with urlopen(request, timeout=30) as response:
+                      return json.load(response)
+              except HTTPError as error:
+                  if error.code == 404:
+                      return None
+                  raise
+
+          def finish(build, message, **values):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                  for key, value in {"build": str(build).lower(), **values}.items():
+                      output.write(f"{key}={value}\n")
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  summary.write(message + "\n")
+
+          def assets(release):
+              return {
+                  asset["name"] for asset in release.get("assets", [])
+                  if asset.get("state") == "uploaded" and asset.get("size", 0) > 0
+              }
+
+          upstream = os.environ["UPSTREAM_REPOSITORY"]
+          release = api(f"repos/{upstream}/releases/latest")
+          if release is None:
+              finish(False, "上游还没有正式 Release。")
+              raise SystemExit(0)
+          tag = release["tag_name"]
+          if release["draft"] or release["prerelease"] or not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+              raise SystemExit("::error::上游最新 Release 不是受支持的正式版本。")
+          version = tag[1:]
+          apk = f"FlClash-{version}-android-arm64.apk"
+          checksums = f"FlClash-{version}-SHA256SUMS"
+          if not {apk, checksums}.issubset(assets(release)):
+              finish(False, f"等待上游 {tag} 上传 ARM64 APK 和校验文件。")
+              raise SystemExit(0)
+          own = api(f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/tags/{tag}")
+          if own and not own["draft"] and not own["prerelease"]:
+              if {apk, checksums, "certificate.txt"}.issubset(assets(own)):
+                  finish(False, f"{tag} 已发布，本次跳过构建。", tag=tag)
+                  raise SystemExit(0)
+          commit = api(f"repos/{upstream}/commits/{tag}")
+          sha = commit["sha"] if commit else ""
+          if not re.fullmatch(r"[0-9a-f]{40}", sha):
+              raise SystemExit("::error::无法解析上游 Release 对应的源码提交。")
+          finish(True, f"准备从上游 {tag} 的源码构建。", tag=tag, sha=sha, apk=apk, checksums=checksums)
+          PY
+
   build:
-    name: Build, sign and release FlClash v0.9.5 ARM64
+    name: Build, sign and publish the upstream version
+    needs: check
+    if: needs.check.outputs.build == 'true'
     permissions:
       contents: write
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      RELEASE_TAG: ${{ needs.check.outputs.tag }}
+      UPSTREAM_SHA: ${{ needs.check.outputs.sha }}
+      APK_NAME: ${{ needs.check.outputs.apk }}
+      CHECKSUMS_NAME: ${{ needs.check.outputs.checksums }}
     steps:
       - name: Check signing settings
         env:
@@ -35,36 +128,88 @@ jobs:
             exit 1
           fi
 
-      - name: Read this repository
+      - name: Fetch the upstream release source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          submodules: recursive
-          persist-credentials: false
-
-      - name: Select project
-        id: project
-        run: |
-          set -euo pipefail
-          if [[ -f pubspec.yaml || -e android || -e core ]]; then
-            test -f tool/package.dart
-            test -f android/app/build.gradle.kts
-            echo 'dir=.' >> "$GITHUB_OUTPUT"
-          else
-            echo 'dir=upstream' >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Fetch official v0.9.5 for a workflow-only repository
-        if: steps.project.outputs.dir == 'upstream'
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          repository: concord-net/FlClash
-          ref: deba70d80d2af509171f9c6465de9d14719f0399
+          repository: ${{ env.UPSTREAM_REPOSITORY }}
+          ref: ${{ env.UPSTREAM_SHA }}
           path: upstream
           submodules: recursive
           persist-credentials: false
 
-      - name: Set the Android app name and package
-        working-directory: ${{ steps.project.outputs.dir }}
+      - name: Read the published upstream APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/official"
+          gh release download "$RELEASE_TAG" --repo "$UPSTREAM_REPOSITORY" \
+            --pattern "$APK_NAME" --pattern "$CHECKSUMS_NAME" --dir "$RUNNER_TEMP/official"
+          gh api "repos/$UPSTREAM_REPOSITORY/releases/tags/$RELEASE_TAG" > "$RUNNER_TEMP/upstream-release.json"
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          temp = Path(os.environ["RUNNER_TEMP"])
+          apk_name = os.environ["APK_NAME"]
+          sums = (temp / "official" / os.environ["CHECKSUMS_NAME"]).read_text(encoding="utf-8")
+          matches = [
+              match[1].lower() for line in sums.splitlines()
+              if (match := re.fullmatch(r"([0-9a-fA-F]{64}) [ *](.+)", line))
+              and match[2] == apk_name
+          ]
+          with (temp / "official" / apk_name).open("rb") as file:
+              digest = hashlib.sha256()
+              for chunk in iter(lambda: file.read(1024 * 1024), b""):
+                  digest.update(chunk)
+          if matches != [digest.hexdigest()]:
+              raise SystemExit("::error::上游 APK 的 SHA-256 校验失败。")
+          candidates = [
+              path for path in (Path(os.environ["ANDROID_HOME"]) / "build-tools").iterdir()
+              if re.fullmatch(r"\d+\.\d+\.\d+", path.name)
+              and (path / "aapt2").is_file() and (path / "apksigner").is_file()
+          ]
+          if not candidates:
+              raise SystemExit("::error::未找到 Android Build Tools。")
+          tools = max(candidates, key=lambda path: tuple(map(int, path.name.split("."))))
+          metadata = subprocess.check_output(
+              [str(tools / "aapt2"), "dump", "badging", str(temp / "official" / apk_name)],
+              text=True,
+          )
+          package = re.search(r"^package: name='[^']+' versionCode='(\d+)' versionName='([^']+)'", metadata, re.M)
+          if package is None or package[2] != os.environ["RELEASE_TAG"][1:]:
+              raise SystemExit("::error::上游 APK 的版本与 Release 标签不匹配。")
+          if "native-code: 'arm64-v8a'" not in metadata.splitlines():
+              raise SystemExit("::error::上游 APK 不是 ARM64 版本。")
+          version_code = int(package[1])
+          # Flutter 的 ARM64 分包偏移为 2000，构建后会再次核对最终版本号。
+          build_number = version_code - 2000
+          if build_number < 1:
+              raise SystemExit("::error::上游 APK 的安装版本号无效。")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(
+                  f"APP_VERSION_NAME={package[2]}\n"
+                  f"APP_VERSION_CODE={version_code}\n"
+                  f"APP_BUILD_NUMBER={build_number}\n"
+                  f"ANDROID_BUILD_TOOLS={tools}\n"
+              )
+          release = json.loads((temp / "upstream-release.json").read_text(encoding="utf-8"))
+          if release["tag_name"] != os.environ["RELEASE_TAG"] or release["draft"] or release["prerelease"]:
+              raise SystemExit("::error::上游 Release 状态发生变化，请重新运行。")
+          notes = (
+              f"Android ARM64 · {os.environ['APP_PACKAGE_NAME']}\n\n"
+              f"Built from https://github.com/{os.environ['UPSTREAM_REPOSITORY']}/tree/{os.environ['UPSTREAM_SHA']}\n\n"
+              + (release.get("body") or "")
+          )
+          (temp / "release-notes.md").write_text(notes, encoding="utf-8")
+          PY
+
+      - name: Set the app name, package and update repository
+        working-directory: upstream
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -76,20 +221,35 @@ jobs:
 
           name = os.environ["APP_NAME"]
           package = os.environ["APP_PACKAGE_NAME"]
+          repository = os.environ["GITHUB_REPOSITORY"]
           if not name.strip() or re.search(r"[\x00-\x1f\x7f]", name):
               raise SystemExit("::error::APP_NAME 不能为空或包含控制字符。")
           if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", package):
               raise SystemExit("::error::APP_PACKAGE_NAME 格式错误。示例为 com.example.app。")
-
+          if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repository):
+              raise SystemExit("::error::GITHUB_REPOSITORY 格式错误。")
           values = Path("android/app/src/release/res/values")
           values.mkdir(parents=True, exist_ok=True)
           resources = ET.Element("resources")
           label = ET.SubElement(resources, "string", name="app_name", formatted="false")
           label.text = json.dumps(name, ensure_ascii=False)
           ET.ElementTree(resources).write(values / "app_name.xml", encoding="utf-8")
+          constants = Path("lib/common/constant.dart")
+          content, count = re.subn(
+              r"(?m)^const repository = '[^']+';$",
+              lambda _: f"const repository = '{repository}';",
+              constants.read_text(encoding="utf-8"),
+          )
+          if count != 1:
+              raise SystemExit("::error::未找到唯一的更新仓库配置。")
+          constants.write_text(content, encoding="utf-8")
+          pubspec = Path("pubspec.yaml")
+          version = f"{os.environ['APP_VERSION_NAME']}+{os.environ['APP_BUILD_NUMBER']}"
+          content, count = re.subn(r"(?m)^version: .+$", f"version: {version}", pubspec.read_text(encoding="utf-8"))
+          if count != 1:
+              raise SystemExit("::error::未找到唯一的应用版本配置。")
+          pubspec.write_text(content, encoding="utf-8")
           PY
-
-          # 直接设置发布版的完整包名，避免追加 .dev 或 .personal。
           cat >> android/app/build.gradle.kts <<'KTS'
 
           androidComponents {
@@ -99,6 +259,39 @@ jobs:
           }
           KTS
 
+      - name: Read the upstream tool versions and CA settings
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          ruby -ryaml -rjson -e 'puts JSON.generate(YAML.safe_load(File.read(ARGV[0]), aliases: true))' \
+            .github/workflows/build.yaml > "$RUNNER_TEMP/upstream-workflow.json"
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          workflow = json.loads((Path(os.environ["RUNNER_TEMP"]) / "upstream-workflow.json").read_text(encoding="utf-8"))
+          steps = workflow["jobs"]["build"]["steps"]
+          ca_step = next(step for step in steps if step.get("name") == "Fetch CA certificates")
+          settings = {**workflow.get("env", {}), **ca_step.get("env", {})}
+          values = {}
+          for key in ("FLUTTER_VERSION", "GO_VERSION", "NDK_VERSION", "CA_BUNDLE", "CA_BUNDLE_SHA256"):
+              value = str(settings.get(key, ""))
+              if not re.fullmatch(r"[A-Za-z0-9_.+-]+", value):
+                  raise SystemExit(f"::error::上游未提供受支持的 {key}。")
+              values[key] = value
+          if not re.fullmatch(r"[0-9a-fA-F]{64}", values["CA_BUNDLE_SHA256"]):
+              raise SystemExit("::error::上游 CA 校验值格式错误。")
+          match = re.search(r"(?m)^\s*bundle=([A-Za-z0-9_./-]+)\s*$", ca_step["run"])
+          if not match or match[1].startswith("/") or ".." in Path(match[1]).parts:
+              raise SystemExit("::error::无法解析上游 CA 文件路径。")
+          values["CA_BUNDLE_PATH"] = match[1]
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              for key, value in values.items():
+                  env.write(f"{key}={value}\n")
+          PY
+
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           java-version: '17'
@@ -106,51 +299,47 @@ jobs:
 
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: '1.27.1'
+          go-version: ${{ env.GO_VERSION }}
           cache: false
 
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           channel: stable
-          flutter-version: '3.50.1'
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: false
 
       - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
         id: ndk
         with:
-          ndk-version: r28c
+          ndk-version: ${{ env.NDK_VERSION }}
           add-to-path: true
           link-to-sdk: true
 
       - name: Compile Android ARM64
-        working-directory: ${{ steps.project.outputs.dir }}
+        working-directory: upstream
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
           ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
         run: |
           set -euo pipefail
-          test -f core/Clash.Meta/go.mod
+          test -f tool/package.dart
           test -f plugins/prism_ui/pubspec.yaml
-          bundle=core/Clash.Meta/component/ca/ca-certificates.crt
-          curl -fsSL --retry 3 https://curl.se/ca/cacert-2026-09-25.pem -o "$bundle"
-          echo "a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505  $bundle" | sha256sum -c -
-          grep -q '^version: 0\.9\.5+' pubspec.yaml
-          sed -i 's/^version: .*/version: 0.9.5+2026112607/' pubspec.yaml
+          mkdir -p "$(dirname "$CA_BUNDLE_PATH")"
+          curl -fsSL --retry 3 "https://curl.se/ca/$CA_BUNDLE" -o "$CA_BUNDLE_PATH"
+          echo "$CA_BUNDLE_SHA256  $CA_BUNDLE_PATH" | sha256sum -c -
           flutter pub get
-          dart tool/package.dart android --arch arm64 --env stable --tag v0.9.5
+          dart tool/package.dart android --arch arm64 --env stable --tag "$RELEASE_TAG"
           mkdir "$RUNNER_TEMP/compiled"
-          cp dist/FlClash-0.9.5-android-arm64.apk "$RUNNER_TEMP/compiled/FlClash.apk"
+          cp "dist/$APK_NAME" "$RUNNER_TEMP/compiled/FlClash.apk"
 
-      - name: Verify the app and ARM64 architecture
+      - name: Verify the app, architecture and upstream version
         working-directory: ${{ runner.temp }}/compiled
         run: |
           set -euo pipefail
-          tools="$ANDROID_HOME/build-tools/37.0.0"
-          "$tools/aapt2" dump badging FlClash.apk > "$RUNNER_TEMP/metadata"
-          grep -F "versionCode='2026114607' versionName='0.9.5'" "$RUNNER_TEMP/metadata"
+          "$ANDROID_BUILD_TOOLS/aapt2" dump badging FlClash.apk > "$RUNNER_TEMP/metadata"
+          grep -F "versionCode='$APP_VERSION_CODE' versionName='$APP_VERSION_NAME'" "$RUNNER_TEMP/metadata"
           grep -Fx "native-code: 'arm64-v8a'" "$RUNNER_TEMP/metadata"
           grep -F "package: name='$APP_PACKAGE_NAME'" "$RUNNER_TEMP/metadata"
-          # aapt2 会转义反斜杠和双引号。
           label=${APP_NAME//\\/\\\\}
           label=${label//\"/\\\"}
           grep -Fx "application-label:'$label'" "$RUNNER_TEMP/metadata"
@@ -167,16 +356,14 @@ jobs:
           trap 'rm -f -- "$store"' EXIT
           printf '%s' "$STORE" | tr -d '[:space:]' | base64 --decode > "$store"
           unset STORE
-          tools="$ANDROID_HOME/build-tools/37.0.0"
           mkdir result
-          apk=FlClash-0.9.5-arm64.apk
-          "$tools/apksigner" sign --ks "$store" --ks-type PKCS12 --ks-key-alias personal \
-            --ks-pass env:PASSWORD --key-pass env:PASSWORD --out "result/$apk" FlClash.apk
+          "$ANDROID_BUILD_TOOLS/apksigner" sign --ks "$store" --ks-type PKCS12 --ks-key-alias personal \
+            --ks-pass env:PASSWORD --key-pass env:PASSWORD --out "result/$APK_NAME" FlClash.apk
           unset PASSWORD
           cd result
-          "$tools/apksigner" verify --print-certs "$apk" > certificate.txt
-          "$tools/aapt2" dump badging "$apk" | cmp - "$RUNNER_TEMP/metadata"
-          sha256sum "$apk" > SHA256SUMS
+          "$ANDROID_BUILD_TOOLS/apksigner" verify --print-certs "$APK_NAME" > certificate.txt
+          "$ANDROID_BUILD_TOOLS/aapt2" dump badging "$APK_NAME" | cmp - "$RUNNER_TEMP/metadata"
+          sha256sum "$APK_NAME" > "$CHECKSUMS_NAME"
           grep 'certificate SHA-256 digest' certificate.txt >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish the signed APK to GitHub Releases
@@ -185,9 +372,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          sha256sum --check SHA256SUMS
-          tag="v0.9.5-build.$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
-          url=$(gh release create "$tag" FlClash-0.9.5-arm64.apk SHA256SUMS certificate.txt \
-            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "$APP_NAME $tag (ARM64)" --notes "Android ARM64 · $APP_PACKAGE_NAME")
-          printf '[GitHub Release](%s)\n' "$url" >> "$GITHUB_STEP_SUMMARY"
+          sha256sum --check "$CHECKSUMS_NAME"
+          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --draft --title "$APP_NAME $RELEASE_TAG (ARM64)" --notes-file "$RUNNER_TEMP/release-notes.md"
+          fi
+          gh release upload "$RELEASE_TAG" "$APK_NAME" "$CHECKSUMS_NAME" certificate.txt \
+            --repo "$GITHUB_REPOSITORY" --clobber
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease=false \
+            --latest --title "$APP_NAME $RELEASE_TAG (ARM64)" --notes-file "$RUNNER_TEMP/release-notes.md"
+          printf '[GitHub Release](https://github.com/%s/releases/tag/%s)\n' \
+            "$GITHUB_REPOSITORY" "$RELEASE_TAG" >> "$GITHUB_STEP_SUMMARY"
