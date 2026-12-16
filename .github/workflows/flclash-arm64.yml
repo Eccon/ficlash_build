@@ -4,7 +4,8 @@ on:
     branches: [main]
   workflow_dispatch:
   schedule:
-    - cron: '23 */2 * * *'
+    # 每天北京时间 10:00 检查一次。
+    - cron: '0 2 * * *'
 
 permissions:
   contents: read
