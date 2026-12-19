@@ -1,15 +1,20 @@
-name: FlClash ARM64
+name: Android ARM64
 on:
   push:
     branches: [main, master]
   workflow_dispatch:
     inputs:
+      app:
+        description: '应用 id，可填 all、flclash 或 bettbox'
+        required: false
+        default: all
+        type: string
       upstream_tag:
-        description: '上游正式版本，例如 v0.9.5。留空则检查最新版。'
+        description: '选择单个应用后，可指定 vX.Y.Z。留空则检查最新版。'
         required: false
         type: string
       rebuild:
-        description: '重新构建并替换所选版本的 APK'
+        description: '重新构建并替换所选应用和版本的 APK'
         required: false
         default: false
         type: boolean
@@ -21,12 +26,14 @@ permissions:
   contents: read
 
 env:
-  APP_NAME: ${{ vars.APP_NAME || 'FlClash 个人版' }}
-  APP_PACKAGE_NAME: ${{ vars.APP_PACKAGE_NAME || 'com.follow.clash.personal' }}
-  UPSTREAM_REPOSITORY: concord-net/FlClash
+  # 可用仓库 Variable APPS_CONFIG 覆盖此列表。
+  # <ID>_APP_NAME 和 <ID>_APP_PACKAGE_NAME 可分别覆盖各应用的名称和包名。
+  # flclash 仍兼容旧的 APP_NAME 和 APP_PACKAGE_NAME。
+  APPS_CONFIG: >-
+    ${{ vars.APPS_CONFIG || '[{"id":"flclash","adapter":"flclash","upstream":"concord-net/FlClash","name":"FlClash 个人版","package":"com.follow.clash.personal"},{"id":"bettbox","adapter":"bettbox","upstream":"appshubcc/Bettbox","name":"今日头条","package":"com.ss.android.article.news"}]' }}
 
 concurrency:
-  group: flclash-arm64-release-sync
+  group: android-arm64-release-sync
   cancel-in-progress: false
 
 defaults:
@@ -35,21 +42,19 @@ defaults:
 
 jobs:
   check:
-    name: Check the latest upstream release
+    name: Check upstream releases
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
-      build: ${{ steps.release.outputs.build }}
-      tag: ${{ steps.release.outputs.tag }}
-      sha: ${{ steps.release.outputs.sha }}
-      apk: ${{ steps.release.outputs.apk }}
-      checksums: ${{ steps.release.outputs.checksums }}
-      latest: ${{ steps.release.outputs.latest }}
+      count: ${{ steps.release.outputs.count }}
+      matrix: ${{ steps.release.outputs.matrix }}
     steps:
       - name: Check upstream and published APKs
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
+          REPOSITORY_VARIABLES: ${{ toJSON(vars) }}
+          SELECTED_APP: ${{ inputs.app || 'all' }}
           REQUESTED_TAG: ${{ inputs.upstream_tag || '' }}
           REBUILD: ${{ inputs.rebuild || false }}
         run: |
@@ -59,7 +64,9 @@ jobs:
           import os
           import re
           from urllib.error import HTTPError
+          from urllib.parse import quote
           from urllib.request import Request, urlopen
+
 
           def api(path):
               request = Request(
@@ -78,12 +85,6 @@ jobs:
                       return None
                   raise
 
-          def finish(build, message, **values):
-              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-                  for key, value in {"build": str(build).lower(), **values}.items():
-                      output.write(f"{key}={value}\n")
-              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-                  summary.write(message + "\n")
 
           def assets(release):
               return {
@@ -91,56 +92,134 @@ jobs:
                   if asset.get("state") == "uploaded" and asset.get("size", 0) > 0
               }
 
-          upstream = os.environ["UPSTREAM_REPOSITORY"]
-          requested = os.environ["REQUESTED_TAG"].strip()
-          if requested and not re.fullmatch(r"v\d+\.\d+\.\d+", requested):
-              raise SystemExit("::error::请选择 vX.Y.Z 格式的上游正式版本。")
-          latest = api(f"repos/{upstream}/releases/latest")
-          release = api(f"repos/{upstream}/releases/tags/{requested}") if requested else latest
-          if release is None:
-              if requested:
-                  raise SystemExit(f"::error::上游没有 {requested} 这个正式 Release。")
-              finish(False, "上游还没有正式 Release。")
-              raise SystemExit(0)
-          tag = release["tag_name"]
-          if release["draft"] or release["prerelease"] or not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
-              raise SystemExit("::error::上游最新 Release 不是受支持的正式版本。")
-          version = tag[1:]
-          apk = f"FlClash-{version}-android-arm64.apk"
-          checksums = f"FlClash-{version}-SHA256SUMS"
-          if not {apk, checksums}.issubset(assets(release)):
-              finish(False, f"等待上游 {tag} 上传 ARM64 APK 和校验文件。")
-              raise SystemExit(0)
-          own = api(f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/tags/{tag}")
-          if own and not own["draft"] and not own["prerelease"] and os.environ["REBUILD"] != "true":
-              if {apk, checksums, "certificate.txt"}.issubset(assets(own)):
-                  finish(False, f"{tag} 已发布，本次跳过构建。", tag=tag)
-                  raise SystemExit(0)
-          commit = api(f"repos/{upstream}/commits/{tag}")
-          sha = commit["sha"] if commit else ""
-          if not re.fullmatch(r"[0-9a-f]{40}", sha):
-              raise SystemExit("::error::无法解析上游 Release 对应的源码提交。")
-          finish(
-              True, f"准备从上游 {tag} 的源码构建。",
-              tag=tag, sha=sha, apk=apk, checksums=checksums,
-              latest=str(latest is not None and tag == latest["tag_name"]).lower(),
-          )
+
+          def configure_apps():
+              apps = json.loads(os.environ["APPS_CONFIG"])
+              variables = json.loads(os.environ["REPOSITORY_VARIABLES"])
+              if not isinstance(apps, list) or not apps or len(apps) > 256:
+                  raise ValueError("APPS_CONFIG 必须包含 1 至 256 个应用配置。")
+              identifiers, packages, prefixes = set(), set(), set()
+              configured = []
+              for entry in apps:
+                  if entry.get("enabled", True) is False:
+                      continue
+                  app = dict(entry)
+                  identifier = app["id"]
+                  if not re.fullmatch(r"[a-z][a-z0-9_]*", identifier):
+                      raise ValueError("应用 id 只能包含小写字母、数字和下划线，且以字母开头。")
+                  if app["adapter"] not in ("flclash", "bettbox"):
+                      raise ValueError(f"{identifier} 需要先添加对应的构建适配步骤。")
+                  if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", app["upstream"]):
+                      raise ValueError(f"{identifier} 的上游仓库格式错误。")
+                  prefix = app.get("release_prefix") or f"{identifier}-"
+                  app["release_prefix"] = prefix
+                  if not re.fullmatch(r"[a-z][a-z0-9_-]*-", prefix):
+                      raise ValueError(f"{identifier} 的 Release 标签前缀格式错误。")
+                  variable_prefix = identifier.upper()
+                  legacy_name = variables.get("APP_NAME") if identifier == "flclash" else None
+                  legacy_package = variables.get("APP_PACKAGE_NAME") if identifier == "flclash" else None
+                  app["app_name"] = variables.get(f"{variable_prefix}_APP_NAME") or legacy_name or app["name"]
+                  app["package_name"] = variables.get(f"{variable_prefix}_APP_PACKAGE_NAME") or legacy_package or app["package"]
+                  if not app["app_name"].strip() or re.search(r"[\x00-\x1f\x7f]", app["app_name"]):
+                      raise ValueError(f"{identifier} 的应用名为空或包含控制字符。")
+                  if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", app["package_name"]):
+                      raise ValueError(f"{identifier} 的应用包名格式错误。")
+                  if identifier in identifiers or app["package_name"] in packages or prefix in prefixes:
+                      raise ValueError("应用 id、包名和 Release 标签前缀必须各不相同。")
+                  identifiers.add(identifier)
+                  packages.add(app["package_name"])
+                  prefixes.add(prefix)
+                  configured.append(app)
+              return configured
+
+
+          def main():
+              apps = configure_apps()
+              selected = os.environ["SELECTED_APP"].strip() or "all"
+              requested = os.environ["REQUESTED_TAG"].strip()
+              if selected != "all" and selected not in {app["id"] for app in apps}:
+                  raise ValueError(f"未找到应用 {selected}。")
+              if requested and (selected == "all" or not re.fullmatch(r"v\d+\.\d+\.\d+", requested)):
+                  raise ValueError("指定上游版本时，请同时选择单个应用，版本格式为 vX.Y.Z。")
+
+              matrix, messages = [], []
+              for app in apps:
+                  if selected != "all" and app["id"] != selected:
+                      continue
+                  upstream = app["upstream"]
+                  latest = api(f"repos/{upstream}/releases/latest")
+                  release = api(f"repos/{upstream}/releases/tags/{quote(requested, safe='')}") if requested else latest
+                  if release is None:
+                      if requested:
+                          raise ValueError(f"{app['id']} 的上游没有 {requested}。")
+                      messages.append(f"{app['id']} 上游还没有正式 Release。")
+                      continue
+                  tag = release["tag_name"]
+                  if release["draft"] or release["prerelease"] or not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+                      raise ValueError(f"{app['id']} 的上游最新 Release 不是受支持的正式版本。")
+                  version = tag[1:]
+                  if app["adapter"] == "flclash":
+                      apk = f"FlClash-{version}-android-arm64.apk"
+                      checksums = f"FlClash-{version}-SHA256SUMS"
+                  else:
+                      apk = f"Bettbox-{version}-android-arm64-v8a.apk"
+                      checksums = "sha256sums.txt"
+                  if not {apk, checksums}.issubset(assets(release)):
+                      messages.append(f"{app['id']} 等待上游 {tag} 上传 ARM64 APK 和校验文件。")
+                      continue
+                  own_tag = app["release_prefix"] + tag
+                  own = api(f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/tags/{quote(own_tag, safe='')}")
+                  if own and not own["draft"] and not own["prerelease"] and os.environ["REBUILD"] != "true":
+                      if {apk, checksums, "certificate.txt"}.issubset(assets(own)):
+                          messages.append(f"{app['id']} {tag} 已发布，本次跳过。")
+                          continue
+                  commit = api(f"repos/{upstream}/commits/{quote(tag, safe='')}")
+                  sha = commit["sha"] if commit else ""
+                  if not re.fullmatch(r"[0-9a-f]{40}", sha):
+                      raise ValueError(f"无法解析 {app['id']} {tag} 的源码提交。")
+                  matrix.append({
+                      "id": app["id"], "adapter": app["adapter"], "upstream": upstream,
+                      "release_prefix": app["release_prefix"],
+                      "app_name": app["app_name"], "package_name": app["package_name"],
+                      "tag": tag, "own_tag": own_tag, "sha": sha,
+                      "apk": apk, "checksums": checksums,
+                  })
+                  messages.append(f"准备构建 {app['id']} {tag}，发布为 {own_tag}。")
+
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                  output.write(f"count={len(matrix)}\n")
+                  output.write("matrix=" + json.dumps({"include": matrix}, ensure_ascii=True, separators=(",", ":")) + "\n")
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  summary.write("\n\n".join(messages) + "\n")
+
+
+          if __name__ == "__main__":
+              main()
           PY
 
   build:
-    name: Build, sign and publish the upstream version
+    name: ${{ matrix.app_name }} ${{ matrix.tag }} ARM64
     needs: check
-    if: needs.check.outputs.build == 'true'
+    if: needs.check.outputs.count != '0'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.check.outputs.matrix) }}
     permissions:
       contents: write
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      RELEASE_TAG: ${{ needs.check.outputs.tag }}
-      UPSTREAM_SHA: ${{ needs.check.outputs.sha }}
-      APK_NAME: ${{ needs.check.outputs.apk }}
-      CHECKSUMS_NAME: ${{ needs.check.outputs.checksums }}
-      MAKE_LATEST: ${{ needs.check.outputs.latest }}
+      APP_ID: ${{ matrix.id }}
+      APP_ADAPTER: ${{ matrix.adapter }}
+      APP_NAME: ${{ matrix.app_name }}
+      APP_PACKAGE_NAME: ${{ matrix.package_name }}
+      UPSTREAM_REPOSITORY: ${{ matrix.upstream }}
+      RELEASE_PREFIX: ${{ matrix.release_prefix }}
+      RELEASE_TAG: ${{ matrix.tag }}
+      OWN_RELEASE_TAG: ${{ matrix.own_tag }}
+      UPSTREAM_SHA: ${{ matrix.sha }}
+      APK_NAME: ${{ matrix.apk }}
+      CHECKSUMS_NAME: ${{ matrix.checksums }}
     steps:
       - name: Check signing settings
         env:
@@ -211,8 +290,9 @@ jobs:
           if "native-code: 'arm64-v8a'" not in metadata.splitlines():
               raise SystemExit("::error::上游 APK 不是 ARM64 版本。")
           version_code = int(package[1])
-          # Flutter 的 ARM64 分包偏移为 2000，构建后会再次核对最终版本号。
-          build_number = version_code - 2000
+          # FlClash 保留 Flutter 的 ARM64 分包偏移，Bettbox 直接使用 pubspec 的 build。
+          offset = 2000 if os.environ["APP_ADAPTER"] == "flclash" else 0
+          build_number = version_code - offset
           if build_number < 1:
               raise SystemExit("::error::上游 APK 的安装版本号无效。")
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
@@ -242,47 +322,233 @@ jobs:
           from pathlib import Path
           from xml.etree import ElementTree as ET
 
+
+          def substitute(path, pattern, replacement, expected=1):
+              path = Path(path)
+              content, count = re.subn(pattern, replacement, path.read_text(encoding="utf-8"))
+              if count != expected:
+                  raise SystemExit(f"::error::{path} 匹配到 {count} 处配置，预期为 {expected} 处。")
+              path.write_text(content, encoding="utf-8")
+
+
           name = os.environ["APP_NAME"]
           package = os.environ["APP_PACKAGE_NAME"]
           repository = os.environ["GITHUB_REPOSITORY"]
-          if not name.strip() or re.search(r"[\x00-\x1f\x7f]", name):
-              raise SystemExit("::error::APP_NAME 不能为空或包含控制字符。")
-          if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", package):
-              raise SystemExit("::error::APP_PACKAGE_NAME 格式错误。示例为 com.example.app。")
+          adapter = os.environ["APP_ADAPTER"]
+          prefix = os.environ["RELEASE_PREFIX"]
           if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repository):
               raise SystemExit("::error::GITHUB_REPOSITORY 格式错误。")
+
           values = Path("android/app/src/release/res/values")
           values.mkdir(parents=True, exist_ok=True)
           resources = ET.Element("resources")
           label = ET.SubElement(resources, "string", name="app_name", formatted="false")
           label.text = json.dumps(name, ensure_ascii=False)
           ET.ElementTree(resources).write(values / "app_name.xml", encoding="utf-8")
-          constants = Path("lib/common/constant.dart")
-          content, count = re.subn(
-              r"(?m)^const repository = '[^']+';$",
+          substitute(
+              "lib/common/constant.dart", r"(?m)^const repository = '[^']+';$",
               lambda _: f"const repository = '{repository}';",
-              constants.read_text(encoding="utf-8"),
           )
-          if count != 1:
-              raise SystemExit("::error::未找到唯一的更新仓库配置。")
-          constants.write_text(content, encoding="utf-8")
-          pubspec = Path("pubspec.yaml")
           version = f"{os.environ['APP_VERSION_NAME']}+{os.environ['APP_BUILD_NUMBER']}"
-          content, count = re.subn(r"(?m)^version: .+$", f"version: {version}", pubspec.read_text(encoding="utf-8"))
-          if count != 1:
-              raise SystemExit("::error::未找到唯一的应用版本配置。")
-          pubspec.write_text(content, encoding="utf-8")
-          PY
-          cat >> android/app/build.gradle.kts <<'KTS'
-
+          substitute("pubspec.yaml", r"(?m)^version: .+$", lambda _: f"version: {version}")
+          with Path("android/app/build.gradle.kts").open("a", encoding="utf-8") as gradle:
+              gradle.write('''
           androidComponents {
               onVariants(selector().withBuildType("release")) { variant ->
                   variant.applicationId.set(providers.environmentVariable("APP_PACKAGE_NAME"))
               }
           }
-          KTS
+          ''')
 
-      - name: Read the upstream tool versions and CA settings
+          if adapter == "bettbox":
+              substitute(
+                  "android/app/src/main/AndroidManifest.xml",
+                  r'android:label="Bettbox"', 'android:label="@string/app_name"', expected=2,
+              )
+              dart_name = json.dumps(name, ensure_ascii=False).replace("$", r"\$")
+              substitute(
+                  "lib/common/identity.dart", r"(?m)^  static const displayName = .+;$",
+                  lambda _: f"  static const displayName = {dart_name};",
+              )
+
+          # 只在构建目录生成此文件，无需另外放入工作流仓库。
+          if prefix:
+              source = r'''const _repository = '__REPOSITORY__';
+          const _tagPrefix = '__TAG_PREFIX__';
+          const _apkPattern = '__APK_PATTERN__';
+          const _checksumsPattern = '__CHECKSUMS_PATTERN__';
+
+          String ownReleaseTag(String tag) =>
+              tag.startsWith(_tagPrefix) ? tag : '$_tagPrefix$tag';
+
+          int _compareVersion(List<int> left, List<int> right) {
+            for (var index = 0; index < 3; index++) {
+              final result = left[index].compareTo(right[index]);
+              if (result != 0) return result;
+            }
+            return 0;
+          }
+
+          // 每个应用按自己的标签前缀查找正式版本。
+          Future<Map<String, dynamic>> latestAppRelease(
+            Future<List<dynamic>> Function(int page) loadPage,
+          ) async {
+            Map<String, dynamic>? latest;
+            List<int>? latestVersion;
+            for (var page = 1; ; page++) {
+              final releases = await loadPage(page);
+              for (final release in releases) {
+                if (release is! Map ||
+                    release['draft'] != false ||
+                    release['prerelease'] != false) {
+                  continue;
+                }
+                final sourceTag = release['tag_name'];
+                if (sourceTag is! String || !sourceTag.startsWith(_tagPrefix)) continue;
+                final tag = sourceTag.substring(_tagPrefix.length);
+                if (!RegExp(r'^v\d+\.\d+\.\d+$').hasMatch(tag)) continue;
+                final version = tag.substring(1);
+                final uploaded = <String>{
+                  for (final asset in (release['assets'] as List? ?? const []))
+                    if (asset is Map &&
+                        asset['name'] is String &&
+                        asset['state'] == 'uploaded' &&
+                        asset['size'] is num &&
+                        asset['size'] > 0)
+                      asset['name'] as String,
+                };
+                if (!uploaded.contains(_apkPattern.replaceAll('{version}', version)) ||
+                    !uploaded.contains(_checksumsPattern.replaceAll('{version}', version))) {
+                  continue;
+                }
+                final numbers = version.split('.').map(int.parse).toList();
+                if (latestVersion == null || _compareVersion(numbers, latestVersion) > 0) {
+                  latestVersion = numbers;
+                  latest = {
+                    ...Map<String, dynamic>.from(release),
+                    'tag_name': tag,
+                    'html_url': 'https://github.com/$_repository/releases/tag/$sourceTag',
+                  };
+                }
+              }
+              if (releases.length < 100) break;
+            }
+            if (latest == null) throw const FormatException('No matching app release');
+            return latest;
+          }
+          '''
+              patterns = {
+                  "flclash": ("FlClash-{version}-android-arm64.apk", "FlClash-{version}-SHA256SUMS"),
+                  "bettbox": ("Bettbox-{version}-android-arm64-v8a.apk", "sha256sums.txt"),
+              }
+              apk_pattern, checksums_pattern = patterns[adapter]
+              for key, value in {
+                  "__REPOSITORY__": repository, "__TAG_PREFIX__": prefix,
+                  "__APK_PATTERN__": apk_pattern, "__CHECKSUMS_PATTERN__": checksums_pattern,
+              }.items():
+                  source = source.replace(key, value)
+              Path("lib/common/release_source.dart").write_text(source, encoding="utf-8")
+              request_path = Path("lib/common/request.dart")
+              content = request_path.read_text(encoding="utf-8")
+              request_path.write_text("import 'release_source.dart';\n\n" + content, encoding="utf-8")
+              if adapter == "bettbox":
+                  # 保留上游的版本比较和安装流程，只改 Release 查询和地址。
+                  substitute(
+                      request_path,
+                      r"(?s)  Future<Map<String, dynamic>\?> checkForUpdate\(\) async \{.*?\n  \}",
+                      lambda _: '''  Future<Map<String, dynamic>?> checkForUpdate() async {
+              try {
+                final release = await latestAppRelease((page) async {
+                  final response = await _dio.get<Uint8List>(
+                    'https://api.github.com/repos/$repository/releases',
+                    queryParameters: {'per_page': 100, 'page': page},
+                    options: Options(responseType: ResponseType.bytes),
+                  );
+                  final bytes = _decompressIfNeeded(
+                    _bytesFromResponse(response), response.headers,
+                  );
+                  return (jsonDecode(utf8.decode(bytes)) as List).cast<dynamic>();
+                });
+                final remoteVersion = release['tag_name'] as String;
+                final version = globalState.packageInfo.version;
+                final compared = utils.compareVersions(
+                  remoteVersion.replaceAll('v', ''),
+                  version,
+                );
+                final hasUpdate =
+                    compared > 0 || (compared == 0 && globalState.isPreRelease);
+                if (!hasUpdate) return null;
+                return {
+                  'tag_name': remoteVersion,
+                  'html_url': release['html_url'],
+                };
+              } catch (e) {
+                commonPrint.warn('Check failed: ${e.formatErrorLog}', module: 'Update');
+              }
+              return null;
+            }''',
+                  )
+                  update_path = Path("lib/common/updater.dart")
+                  content = update_path.read_text(encoding="utf-8")
+                  content = "import 'release_source.dart';\n\n" + content
+                  for before, after in (
+                      ("releases/tag/$tagName", "releases/tag/${ownReleaseTag(tagName)}"),
+                      ("releases/download/$tagName/$name", "releases/download/${ownReleaseTag(tagName)}/$name"),
+                  ):
+                      if content.count(before) != 1:
+                          raise SystemExit(f"::error::无法定位 Bettbox 更新地址 {before}。")
+                      content = content.replace(before, after)
+                  update_path.write_text(content, encoding="utf-8")
+              else:
+                  substitute(
+                      request_path,
+                      r"(?s)  Future<Map<String, dynamic>> newestRelease\(UpdateChannel channel\) \{.*?\n  \}",
+                      lambda _: '''  Future<Map<String, dynamic>> newestRelease(UpdateChannel channel) {
+              return latestAppRelease((page) async {
+                final response = await dio.get<List<dynamic>>(
+                  'https://api.github.com/repos/$repository/releases',
+                  queryParameters: {'per_page': 100, 'page': page},
+                  options: Options(responseType: ResponseType.json),
+                );
+                return response.data ?? <dynamic>[];
+              });
+            }''',
+                  )
+                  update_path = Path("lib/common/app_update.dart")
+                  content = update_path.read_text(encoding="utf-8")
+                  content = "import 'release_source.dart';\n\n" + content
+                  for before, after in (
+                      ("releases/tag/$tag", "releases/tag/${ownReleaseTag(tag)}"),
+                      ("releases/download/$tag/$name", "releases/download/${ownReleaseTag(tag)}/$name"),
+                  ):
+                      if content.count(before) != 1:
+                          raise SystemExit(f"::error::无法定位 FlClash 更新地址 {before}。")
+                      content = content.replace(before, after)
+                  update_path.write_text(content, encoding="utf-8")
+          PY
+
+      - name: Keep the upstream User-Agent product name
+        if: env.APP_ADAPTER == 'flclash'
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          # 显示名可以含中文。订阅请求继续使用上游的英文产品名。
+          # 版本号仍从 PackageInfo.version 读取。
+          path = Path("lib/common/package.dart")
+          source = path.read_text(encoding="utf-8")
+          original = "'$appName/v$version'"
+          replacement = "'FlClash/v$version'"
+          if source.count(original) == 1:
+              source = source.replace(original, replacement, 1)
+              path.write_text(source, encoding="utf-8")
+          elif source.count(replacement) != 1:
+              raise SystemExit("::error::上游默认 UA 的代码结构已变化，请核对 lib/common/package.dart。")
+          PY
+
+      - name: Read the upstream build settings
         working-directory: upstream
         run: |
           set -euo pipefail
@@ -296,20 +562,41 @@ jobs:
 
           workflow = json.loads((Path(os.environ["RUNNER_TEMP"]) / "upstream-workflow.json").read_text(encoding="utf-8"))
           steps = workflow["jobs"]["build"]["steps"]
-          ca_step = next(step for step in steps if step.get("name") == "Fetch CA certificates")
-          settings = {**workflow.get("env", {}), **ca_step.get("env", {})}
           values = {}
-          for key in ("FLUTTER_VERSION", "GO_VERSION", "NDK_VERSION", "CA_BUNDLE", "CA_BUNDLE_SHA256"):
-              value = str(settings.get(key, ""))
-              if not re.fullmatch(r"[A-Za-z0-9_.+-]+", value):
-                  raise SystemExit(f"::error::上游未提供受支持的 {key}。")
-              values[key] = value
-          if not re.fullmatch(r"[0-9a-fA-F]{64}", values["CA_BUNDLE_SHA256"]):
-              raise SystemExit("::error::上游 CA 校验值格式错误。")
-          match = re.search(r"(?m)^\s*bundle=([A-Za-z0-9_./-]+)\s*$", ca_step["run"])
-          if not match or match[1].startswith("/") or ".." in Path(match[1]).parts:
-              raise SystemExit("::error::无法解析上游 CA 文件路径。")
-          values["CA_BUNDLE_PATH"] = match[1]
+          if os.environ["APP_ADAPTER"] == "flclash":
+              ca_step = next(step for step in steps if step.get("name") == "Fetch CA certificates")
+              settings = {**workflow.get("env", {}), **ca_step.get("env", {})}
+              for key in ("FLUTTER_VERSION", "GO_VERSION", "NDK_VERSION", "CA_BUNDLE", "CA_BUNDLE_SHA256"):
+                  value = str(settings.get(key, ""))
+                  if not re.fullmatch(r"[A-Za-z0-9_.+-]+", value):
+                      raise SystemExit(f"::error::上游未提供受支持的 {key}。")
+                  values[key] = value
+              if not re.fullmatch(r"[0-9a-fA-F]{64}", values["CA_BUNDLE_SHA256"]):
+                  raise SystemExit("::error::上游 CA 校验值格式错误。")
+              match = re.search(r"(?m)^\s*bundle=([A-Za-z0-9_./-]+)\s*$", ca_step["run"])
+              if not match or match[1].startswith("/") or ".." in Path(match[1]).parts:
+                  raise SystemExit("::error::无法解析上游 CA 文件路径。")
+              values["CA_BUNDLE_PATH"] = match[1]
+              values["JAVA_VERSION"] = "17"
+              values["GO_DOWNLOAD_BASE_URL"] = ""
+          else:
+              values["FLUTTER_VERSION"] = json.loads(Path(".fvmrc").read_text(encoding="utf-8"))["flutter"]
+              go_step = next(step for step in steps if step.get("uses", "").startswith("actions/setup-go@"))
+              values["GO_VERSION"] = str(go_step["with"]["go-version"])
+              values["GO_DOWNLOAD_BASE_URL"] = go_step["with"].get("go-download-base-url", "")
+              java_step = next(step for step in steps if step.get("name") == "Setup Java (Android)")
+              values["JAVA_VERSION"] = str(java_step["with"]["java-version"])
+              ndk = re.search(r'ndkVersion\s*=\s*"(\d+\.\d+\.\d+)"', Path("android/app/build.gradle.kts").read_text(encoding="utf-8"))
+              if not ndk:
+                  raise SystemExit("::error::无法读取 Bettbox 的 NDK 版本。")
+              values["NDK_VERSION"] = ndk[1]
+              values["SENTRY_BACKEND"] = str(workflow.get("env", {}).get("SENTRY_BACKEND", "none"))
+              for key in ("FLUTTER_VERSION", "GO_VERSION", "JAVA_VERSION", "NDK_VERSION", "SENTRY_BACKEND"):
+                  if not re.fullmatch(r"[A-Za-z0-9_.+-]+", values[key]):
+                      raise SystemExit(f"::error::Bettbox 的 {key} 格式错误。")
+              if values["GO_DOWNLOAD_BASE_URL"] and not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases/download/[A-Za-z0-9_.-]+", values["GO_DOWNLOAD_BASE_URL"]):
+                  raise SystemExit("::error::Bettbox 的 Go 下载地址格式错误。")
+
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
               for key, value in values.items():
                   env.write(f"{key}={value}\n")
@@ -317,7 +604,7 @@ jobs:
 
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
-          java-version: '17'
+          java-version: ${{ env.JAVA_VERSION }}
           distribution: temurin
 
       - name: Setup Gradle
@@ -370,9 +657,19 @@ jobs:
           }
           GRADLE
 
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+      - name: Setup Go
+        if: env.GO_DOWNLOAD_BASE_URL == ''
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Setup upstream Go distribution
+        if: env.GO_DOWNLOAD_BASE_URL != ''
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          go-download-base-url: ${{ env.GO_DOWNLOAD_BASE_URL }}
           cache: false
 
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
@@ -383,27 +680,60 @@ jobs:
 
       - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
         id: ndk
+        if: env.APP_ADAPTER == 'flclash'
         with:
           ndk-version: ${{ env.NDK_VERSION }}
           add-to-path: true
           link-to-sdk: true
 
+      - name: Setup Bettbox NDK
+        if: env.APP_ADAPTER == 'bettbox'
+        id: bettbox_ndk
+        run: |
+          set -euo pipefail
+          ndk_path="$ANDROID_HOME/ndk/$NDK_VERSION"
+          if [[ ! -f "$ndk_path/source.properties" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION"
+          fi
+          test -f "$ndk_path/source.properties"
+          echo "ndk-path=$ndk_path" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Bettbox Rust target
+        if: env.APP_ADAPTER == 'bettbox'
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --target aarch64-linux-android
+          rustup default stable
+
       - name: Compile Android ARM64
         working-directory: upstream
         env:
-          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
-          ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
+          ANDROID_NDK: ${{ steps.ndk.outputs.ndk-path || steps.bettbox_ndk.outputs.ndk-path }}
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path || steps.bettbox_ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path || steps.bettbox_ndk.outputs.ndk-path }}
         run: |
           set -euo pipefail
-          test -f tool/package.dart
-          test -f plugins/prism_ui/pubspec.yaml
-          mkdir -p "$(dirname "$CA_BUNDLE_PATH")"
-          curl -fsSL --retry 3 "https://curl.se/ca/$CA_BUNDLE" -o "$CA_BUNDLE_PATH"
-          echo "$CA_BUNDLE_SHA256  $CA_BUNDLE_PATH" | sha256sum -c -
-          flutter pub get
+          if [[ "$APP_ADAPTER" == flclash ]]; then
+            test -f tool/package.dart
+            test -f plugins/prism_ui/pubspec.yaml
+            mkdir -p "$(dirname "$CA_BUNDLE_PATH")"
+            curl -fsSL --retry 3 "https://curl.se/ca/$CA_BUNDLE" -o "$CA_BUNDLE_PATH"
+            echo "$CA_BUNDLE_SHA256  $CA_BUNDLE_PATH" | sha256sum -c -
+          else
+            test -f setup.dart
+            test -f plugins/flutter_distributor/packages/flutter_distributor/pubspec.yaml
+          fi
+          build_android() {
+            flutter pub get || return $?
+            if [[ "$APP_ADAPTER" == flclash ]]; then
+              dart tool/package.dart android --arch arm64 --env stable --tag "$RELEASE_TAG"
+            else
+              dart run build_runner build || return $?
+              dart setup.dart android --arch arm64 --env stable
+            fi
+          }
           for attempt in 1 2 3; do
-            if dart tool/package.dart android --arch arm64 --env stable --tag "$RELEASE_TAG" \
-              2>&1 | tee "$RUNNER_TEMP/android-build.log"; then
+            if build_android 2>&1 | tee "$RUNNER_TEMP/android-build.log"; then
               break
             else
               status=$?
@@ -418,13 +748,13 @@ jobs:
             sleep "$delay"
           done
           mkdir "$RUNNER_TEMP/compiled"
-          cp "dist/$APK_NAME" "$RUNNER_TEMP/compiled/FlClash.apk"
+          cp "dist/$APK_NAME" "$RUNNER_TEMP/compiled/app.apk"
 
       - name: Verify the app, architecture and upstream version
         working-directory: ${{ runner.temp }}/compiled
         run: |
           set -euo pipefail
-          "$ANDROID_BUILD_TOOLS/aapt2" dump badging FlClash.apk > "$RUNNER_TEMP/metadata"
+          "$ANDROID_BUILD_TOOLS/aapt2" dump badging app.apk > "$RUNNER_TEMP/metadata"
           grep -F "versionCode='$APP_VERSION_CODE' versionName='$APP_VERSION_NAME'" "$RUNNER_TEMP/metadata"
           grep -Fx "native-code: 'arm64-v8a'" "$RUNNER_TEMP/metadata"
           grep -F "package: name='$APP_PACKAGE_NAME'" "$RUNNER_TEMP/metadata"
@@ -446,7 +776,7 @@ jobs:
           unset STORE
           mkdir result
           "$ANDROID_BUILD_TOOLS/apksigner" sign --ks "$store" --ks-type PKCS12 --ks-key-alias personal \
-            --ks-pass env:PASSWORD --key-pass env:PASSWORD --out "result/$APK_NAME" FlClash.apk
+            --ks-pass env:PASSWORD --key-pass env:PASSWORD --out "result/$APK_NAME" app.apk
           unset PASSWORD
           cd result
           "$ANDROID_BUILD_TOOLS/apksigner" verify --print-certs "$APK_NAME" > certificate.txt
@@ -461,13 +791,13 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum --check "$CHECKSUMS_NAME"
-          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+          if ! gh release view "$OWN_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$OWN_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
               --draft --title "$APP_NAME $RELEASE_TAG (ARM64)" --notes-file "$RUNNER_TEMP/release-notes.md"
           fi
-          gh release upload "$RELEASE_TAG" "$APK_NAME" "$CHECKSUMS_NAME" certificate.txt \
+          gh release upload "$OWN_RELEASE_TAG" "$APK_NAME" "$CHECKSUMS_NAME" certificate.txt \
             --repo "$GITHUB_REPOSITORY" --clobber
-          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease=false \
-            --latest="$MAKE_LATEST" --title "$APP_NAME $RELEASE_TAG (ARM64)" --notes-file "$RUNNER_TEMP/release-notes.md"
+          gh release edit "$OWN_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease=false \
+            --latest=false --title "$APP_NAME $RELEASE_TAG (ARM64)" --notes-file "$RUNNER_TEMP/release-notes.md"
           printf '[GitHub Release](https://github.com/%s/releases/tag/%s)\n' \
-            "$GITHUB_REPOSITORY" "$RELEASE_TAG" >> "$GITHUB_STEP_SUMMARY"
+            "$GITHUB_REPOSITORY" "$OWN_RELEASE_TAG" >> "$GITHUB_STEP_SUMMARY"
