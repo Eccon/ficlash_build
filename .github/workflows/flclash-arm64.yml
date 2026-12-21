@@ -160,17 +160,19 @@ jobs:
                   version = tag[1:]
                   if app["adapter"] == "flclash":
                       apk = f"FlClash-{version}-android-arm64.apk"
+                      apks = [apk]
                       checksums = f"FlClash-{version}-SHA256SUMS"
                   else:
                       apk = f"Bettbox-{version}-android-arm64-v8a.apk"
+                      apks = [apk, f"Bettbox-{version}-android-standard-arm64-v8a.apk"]
                       checksums = "sha256sums.txt"
-                  if not {apk, checksums}.issubset(assets(release)):
-                      messages.append(f"{app['id']} 等待上游 {tag} 上传 ARM64 APK 和校验文件。")
+                  if not {*apks, checksums}.issubset(assets(release)):
+                      messages.append(f"{app['id']} 等待上游 {tag} 上传所需的全部 ARM64 APK 和校验文件。")
                       continue
                   own_tag = app["release_prefix"] + tag
                   own = api(f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/tags/{quote(own_tag, safe='')}")
                   if own and not own["draft"] and not own["prerelease"] and os.environ["REBUILD"] != "true":
-                      if {apk, checksums, "certificate.txt"}.issubset(assets(own)):
+                      if {*apks, checksums, "certificate.txt"}.issubset(assets(own)):
                           messages.append(f"{app['id']} {tag} 已发布，本次跳过。")
                           continue
                   commit = api(f"repos/{upstream}/commits/{quote(tag, safe='')}")
@@ -182,7 +184,7 @@ jobs:
                       "release_prefix": app["release_prefix"],
                       "app_name": app["app_name"], "package_name": app["package_name"],
                       "tag": tag, "own_tag": own_tag, "sha": sha,
-                      "apk": apk, "checksums": checksums,
+                      "apk": apk, "apks": apks, "checksums": checksums,
                   })
                   messages.append(f"准备构建 {app['id']} {tag}，发布为 {own_tag}。")
 
@@ -219,6 +221,7 @@ jobs:
       OWN_RELEASE_TAG: ${{ matrix.own_tag }}
       UPSTREAM_SHA: ${{ matrix.sha }}
       APK_NAME: ${{ matrix.apk }}
+      APK_NAMES: ${{ toJSON(matrix.apks) }}
       CHECKSUMS_NAME: ${{ matrix.checksums }}
     steps:
       - name: Check signing settings
@@ -241,14 +244,19 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
-      - name: Read the published upstream APK
+      - name: Read the published upstream APKs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir "$RUNNER_TEMP/official"
+          mapfile -t apk_names < <(jq -er '.[]' <<< "$APK_NAMES")
+          download_args=()
+          for apk_name in "${apk_names[@]}"; do
+            download_args+=(--pattern "$apk_name")
+          done
           gh release download "$RELEASE_TAG" --repo "$UPSTREAM_REPOSITORY" \
-            --pattern "$APK_NAME" --pattern "$CHECKSUMS_NAME" --dir "$RUNNER_TEMP/official"
+            "${download_args[@]}" --pattern "$CHECKSUMS_NAME" --dir "$RUNNER_TEMP/official"
           gh api "repos/$UPSTREAM_REPOSITORY/releases/tags/$RELEASE_TAG" > "$RUNNER_TEMP/upstream-release.json"
           python3 - <<'PY'
           import hashlib
@@ -259,19 +267,8 @@ jobs:
           from pathlib import Path
 
           temp = Path(os.environ["RUNNER_TEMP"])
-          apk_name = os.environ["APK_NAME"]
+          apk_names = json.loads(os.environ["APK_NAMES"])
           sums = (temp / "official" / os.environ["CHECKSUMS_NAME"]).read_text(encoding="utf-8")
-          matches = [
-              match[1].lower() for line in sums.splitlines()
-              if (match := re.fullmatch(r"([0-9a-fA-F]{64}) [ *](.+)", line))
-              and match[2] == apk_name
-          ]
-          with (temp / "official" / apk_name).open("rb") as file:
-              digest = hashlib.sha256()
-              for chunk in iter(lambda: file.read(1024 * 1024), b""):
-                  digest.update(chunk)
-          if matches != [digest.hexdigest()]:
-              raise SystemExit("::error::上游 APK 的 SHA-256 校验失败。")
           candidates = [
               path for path in (Path(os.environ["ANDROID_HOME"]) / "build-tools").iterdir()
               if re.fullmatch(r"\d+\.\d+\.\d+", path.name)
@@ -280,16 +277,31 @@ jobs:
           if not candidates:
               raise SystemExit("::error::未找到 Android Build Tools。")
           tools = max(candidates, key=lambda path: tuple(map(int, path.name.split("."))))
-          metadata = subprocess.check_output(
-              [str(tools / "aapt2"), "dump", "badging", str(temp / "official" / apk_name)],
-              text=True,
-          )
-          package = re.search(r"^package: name='[^']+' versionCode='(\d+)' versionName='([^']+)'", metadata, re.M)
-          if package is None or package[2] != os.environ["RELEASE_TAG"][1:]:
-              raise SystemExit("::error::上游 APK 的版本与 Release 标签不匹配。")
-          if "native-code: 'arm64-v8a'" not in metadata.splitlines():
-              raise SystemExit("::error::上游 APK 不是 ARM64 版本。")
-          version_code = int(package[1])
+          expected_version = os.environ["RELEASE_TAG"][1:]
+          version_code = None
+          for apk_name in apk_names:
+              path = temp / "official" / apk_name
+              matches = [
+                  match[1].lower() for line in sums.splitlines()
+                  if (match := re.fullmatch(r"([0-9a-fA-F]{64}) [ *](.+)", line))
+                  and match[2] == apk_name
+              ]
+              digest = hashlib.sha256()
+              with path.open("rb") as file:
+                  for chunk in iter(lambda: file.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              if matches != [digest.hexdigest()]:
+                  raise SystemExit(f"::error::上游 APK 的 SHA-256 校验失败，文件为 {apk_name}。")
+              metadata = subprocess.check_output([str(tools / "aapt2"), "dump", "badging", str(path)], text=True)
+              package = re.search(r"^package: name='[^']+' versionCode='(\d+)' versionName='([^']+)'", metadata, re.M)
+              if package is None or package[2] != expected_version:
+                  raise SystemExit(f"::error::上游 APK 的版本与 Release 标签不匹配，文件为 {apk_name}。")
+              if "native-code: 'arm64-v8a'" not in metadata.splitlines():
+                  raise SystemExit(f"::error::上游 APK 不是 ARM64 版本，文件为 {apk_name}。")
+              if version_code is not None and version_code != int(package[1]):
+                  raise SystemExit("::error::上游不同构建的安装版本号不一致，请核对。")
+              version_code = int(package[1])
+
           # FlClash 保留 Flutter 的 ARM64 分包偏移，Bettbox 直接使用 pubspec 的 build。
           offset = 2000 if os.environ["APP_ADAPTER"] == "flclash" else 0
           build_number = version_code - offset
@@ -297,7 +309,7 @@ jobs:
               raise SystemExit("::error::上游 APK 的安装版本号无效。")
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
               env.write(
-                  f"APP_VERSION_NAME={package[2]}\n"
+                  f"APP_VERSION_NAME={expected_version}\n"
                   f"APP_VERSION_CODE={version_code}\n"
                   f"APP_BUILD_NUMBER={build_number}\n"
                   f"ANDROID_BUILD_TOOLS={tools}\n"
@@ -305,10 +317,9 @@ jobs:
           release = json.loads((temp / "upstream-release.json").read_text(encoding="utf-8"))
           if release["tag_name"] != os.environ["RELEASE_TAG"] or release["draft"] or release["prerelease"]:
               raise SystemExit("::error::上游 Release 状态发生变化，请重新运行。")
-          notes = (
-              f"Android ARM64 · {os.environ['APP_PACKAGE_NAME']}\n\n"
+          (temp / "release-notes.md").write_text(
+              f"Android ARM64 · {os.environ['APP_PACKAGE_NAME']}\n", encoding="utf-8",
           )
-          (temp / "release-notes.md").write_text(notes, encoding="utf-8")
           PY
 
       - name: Set the app name, package and update repository
@@ -722,7 +733,7 @@ jobs:
           rustup toolchain install stable --profile minimal --target aarch64-linux-android
           rustup default stable
 
-      - name: Compile Android ARM64
+      - name: Compile Android ARM64 APKs
         working-directory: upstream
         env:
           ANDROID_NDK: ${{ steps.ndk.outputs.ndk-path || steps.bettbox_ndk.outputs.ndk-path }}
@@ -740,46 +751,61 @@ jobs:
             test -f setup.dart
             test -f plugins/flutter_distributor/packages/flutter_distributor/pubspec.yaml
           fi
-          build_android() {
+          mapfile -t apk_names < <(jq -er '.[]' <<< "$APK_NAMES")
+          mkdir "$RUNNER_TEMP/compiled"
+          build_android_variant() {
+            local apk_name="$1"
             flutter pub get || return $?
             if [[ "$APP_ADAPTER" == flclash ]]; then
-              dart tool/package.dart android --arch arm64 --env stable --tag "$RELEASE_TAG"
+              dart tool/package.dart android --arch arm64 --env stable --tag "$RELEASE_TAG" || return $?
             else
               dart run build_runner build || return $?
-              dart setup.dart android --arch arm64 --env stable
+              local variant_args=()
+              if [[ "$apk_name" == *-android-standard-* ]]; then
+                variant_args+=(--standard)
+              fi
+              dart setup.dart android --arch arm64 --env stable "${variant_args[@]}" || return $?
             fi
+            test -s "dist/$apk_name"
           }
-          for attempt in 1 2 3; do
-            if build_android 2>&1 | tee "$RUNNER_TEMP/android-build.log"; then
-              break
-            else
-              status=$?
-            fi
-            if [[ "$attempt" -eq 3 ]] || ! grep -Eiq \
-              'Received status code (429|502|503|504)|Too Many Requests|Read timed out|Connect timed out|Connection reset' \
-              "$RUNNER_TEMP/android-build.log"; then
-              exit "$status"
-            fi
-            delay=$((60 * attempt * attempt))
-            echo "::warning::依赖下载失败，等待 $delay 秒后重试（$attempt/3）。"
-            sleep "$delay"
+          for apk_name in "${apk_names[@]}"; do
+            for attempt in 1 2 3; do
+              rm -f -- "dist/$apk_name"
+              if build_android_variant "$apk_name" 2>&1 | tee "$RUNNER_TEMP/android-build.log"; then
+                break
+              else
+                status=$?
+              fi
+              if [[ "$attempt" -eq 3 ]] || ! grep -Eiq \
+                'Received status code (429|502|503|504)|Too Many Requests|Read timed out|Connect timed out|Connection reset' \
+                "$RUNNER_TEMP/android-build.log"; then
+                exit "$status"
+              fi
+              delay=$((60 * attempt * attempt))
+              echo "::warning::依赖下载失败，等待 $delay 秒后重试（$attempt/3）。"
+              sleep "$delay"
+            done
+            cp "dist/$apk_name" "$RUNNER_TEMP/compiled/$apk_name"
           done
-          mkdir "$RUNNER_TEMP/compiled"
-          cp "dist/$APK_NAME" "$RUNNER_TEMP/compiled/app.apk"
 
-      - name: Verify the app, architecture and upstream version
+      - name: Verify the apps, architecture and upstream version
         working-directory: ${{ runner.temp }}/compiled
         run: |
           set -euo pipefail
-          "$ANDROID_BUILD_TOOLS/aapt2" dump badging app.apk > "$RUNNER_TEMP/metadata"
-          grep -F "versionCode='$APP_VERSION_CODE' versionName='$APP_VERSION_NAME'" "$RUNNER_TEMP/metadata"
-          grep -Fx "native-code: 'arm64-v8a'" "$RUNNER_TEMP/metadata"
-          grep -F "package: name='$APP_PACKAGE_NAME'" "$RUNNER_TEMP/metadata"
+          mapfile -t apk_names < <(jq -er '.[]' <<< "$APK_NAMES")
+          mkdir "$RUNNER_TEMP/metadata"
           label=${APP_NAME//\\/\\\\}
           label=${label//\"/\\\"}
-          grep -Fx "application-label:'$label'" "$RUNNER_TEMP/metadata"
+          for apk_name in "${apk_names[@]}"; do
+            metadata="$RUNNER_TEMP/metadata/$apk_name.txt"
+            "$ANDROID_BUILD_TOOLS/aapt2" dump badging "$apk_name" > "$metadata"
+            grep -F "versionCode='$APP_VERSION_CODE' versionName='$APP_VERSION_NAME'" "$metadata"
+            grep -Fx "native-code: 'arm64-v8a'" "$metadata"
+            grep -F "package: name='$APP_PACKAGE_NAME'" "$metadata"
+            grep -Fx "application-label:'$label'" "$metadata"
+          done
 
-      - name: Sign with the saved key and verify the result
+      - name: Sign with the saved key and verify both builds
         working-directory: ${{ runner.temp }}/compiled
         env:
           STORE: ${{ secrets.FLCLASH_P12 }}
@@ -791,29 +817,65 @@ jobs:
           trap 'rm -f -- "$store"' EXIT
           printf '%s' "$STORE" | tr -d '[:space:]' | base64 --decode > "$store"
           unset STORE
+          mapfile -t apk_names < <(jq -er '.[]' <<< "$APK_NAMES")
           mkdir result
-          "$ANDROID_BUILD_TOOLS/apksigner" sign --ks "$store" --ks-type PKCS12 --ks-key-alias personal \
-            --ks-pass env:PASSWORD --key-pass env:PASSWORD --out "result/$APK_NAME" app.apk
+          expected_certificate=''
+          : > "result/$CHECKSUMS_NAME"
+          for apk_name in "${apk_names[@]}"; do
+            "$ANDROID_BUILD_TOOLS/apksigner" sign --ks "$store" --ks-type PKCS12 --ks-key-alias personal \
+              --ks-pass env:PASSWORD --key-pass env:PASSWORD --out "result/$apk_name" "$apk_name"
+            certificate="$RUNNER_TEMP/$apk_name.certificate.txt"
+            "$ANDROID_BUILD_TOOLS/apksigner" verify --print-certs "result/$apk_name" > "$certificate"
+            actual_certificate=$(grep 'certificate SHA-256 digest:' "$certificate")
+            if [[ -z "$expected_certificate" ]]; then
+              expected_certificate="$actual_certificate"
+              cp "$certificate" result/certificate.txt
+            elif [[ "$actual_certificate" != "$expected_certificate" ]]; then
+              echo "::error::不同 APK 的签名证书不一致。"
+              exit 1
+            fi
+            "$ANDROID_BUILD_TOOLS/aapt2" dump badging "result/$apk_name" | cmp - "$RUNNER_TEMP/metadata/$apk_name.txt"
+            (cd result && sha256sum "$apk_name") >> "result/$CHECKSUMS_NAME"
+          done
           unset PASSWORD
-          cd result
-          "$ANDROID_BUILD_TOOLS/apksigner" verify --print-certs "$APK_NAME" > certificate.txt
-          "$ANDROID_BUILD_TOOLS/aapt2" dump badging "$APK_NAME" | cmp - "$RUNNER_TEMP/metadata"
-          sha256sum "$APK_NAME" > "$CHECKSUMS_NAME"
-          grep 'certificate SHA-256 digest' certificate.txt >> "$GITHUB_STEP_SUMMARY"
+          (cd result && sha256sum --check "$CHECKSUMS_NAME")
+          printf '%s\n' "$expected_certificate" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Publish the signed APK to GitHub Releases
+      - name: Publish the signed APKs to GitHub Releases
         working-directory: ${{ runner.temp }}/compiled/result
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          mapfile -t apk_names < <(jq -er '.[]' <<< "$APK_NAMES")
           sha256sum --check "$CHECKSUMS_NAME"
-          if ! gh release view "$OWN_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+          if gh release view "$OWN_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            # 重建已有版本时先转为草稿，避免客户端读到正在替换的文件。
+            gh release edit "$OWN_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=true
+          else
             gh release create "$OWN_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
               --draft --title "$APP_NAME $RELEASE_TAG (ARM64)" --notes-file "$RUNNER_TEMP/release-notes.md"
           fi
-          gh release upload "$OWN_RELEASE_TAG" "$APK_NAME" "$CHECKSUMS_NAME" certificate.txt \
+          gh release upload "$OWN_RELEASE_TAG" "${apk_names[@]}" "$CHECKSUMS_NAME" certificate.txt \
             --repo "$GITHUB_REPOSITORY" --clobber
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$OWN_RELEASE_TAG" > "$RUNNER_TEMP/published-release.json"
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          release = json.loads((Path(os.environ["RUNNER_TEMP"]) / "published-release.json").read_text(encoding="utf-8"))
+          required = [*json.loads(os.environ["APK_NAMES"]), os.environ["CHECKSUMS_NAME"], "certificate.txt"]
+          uploaded = {
+              asset["name"]: asset["size"] for asset in release.get("assets", [])
+              if asset.get("state") == "uploaded"
+          }
+          if not release.get("draft"):
+              raise SystemExit("::error::待发布的 Release 不是草稿。")
+          for name in required:
+              if uploaded.get(name) != Path(name).stat().st_size:
+                  raise SystemExit(f"::error::Release 文件未完整上传，文件为 {name}。")
+          PY
           gh release edit "$OWN_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease=false \
             --latest=false --title "$APP_NAME $RELEASE_TAG (ARM64)" --notes-file "$RUNNER_TEMP/release-notes.md"
           printf '[GitHub Release](https://github.com/%s/releases/tag/%s)\n' \
