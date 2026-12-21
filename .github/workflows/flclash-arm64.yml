@@ -858,7 +858,13 @@ jobs:
           fi
           gh release upload "$OWN_RELEASE_TAG" "${apk_names[@]}" "$CHECKSUMS_NAME" certificate.txt \
             --repo "$GITHUB_REPOSITORY" --clobber
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$OWN_RELEASE_TAG" > "$RUNNER_TEMP/published-release.json"
+          # 按标签的 REST 接口只查询已发布版本。先获取草稿的数字 ID。
+          release_id=$(gh release view "$OWN_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json databaseId --jq '.databaseId')
+          if [[ ! "$release_id" =~ ^[0-9]+$ ]]; then
+            echo "::error::无法读取待发布 Release 的数字 ID。"
+            exit 1
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" > "$RUNNER_TEMP/published-release.json"
           python3 - <<'PY'
           import json
           import os
